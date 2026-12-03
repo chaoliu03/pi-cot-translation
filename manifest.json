@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.qljiange.cot-translation",
+  "name": "CoT Translation",
+  "version": "1.0.0",
+  "description": "Translate reasoning rows automatically when they expand. Free Google translation or a paid model: an already-added model, or your own OpenAI-compatible endpoint with your key.",
+  "i18n": {
+    "en": {
+      "name": "CoT Translation",
+      "description": "Translate reasoning rows automatically when they expand. Free Google translation or a paid model: an already-added model, or your own OpenAI-compatible endpoint with your key.",
+      "safetyNotes": "Sends the text of an expanded reasoning row to the channel you choose: Google translate (free), a model already configured in this app, or your own OpenAI-compatible endpoint. The custom API key is stored as plain text in the plugin settings file on this machine. No session record, model context or reasoning parameter is changed."
+    },
+    "zh-CN": {
+      "name": "思考过程翻译",
+      "description": "思考行展开即自动翻译。可选免费 Google 翻译，或付费模型：已添加的模型，或用自己 key 的自定义 OpenAI 兼容接口。",
+      "safetyNotes": "只把已展开的思考行文本发给你选择的通道：免费 Google 翻译、本应用已配置的模型，或你自己的 OpenAI 兼容接口。自定义 API Key 以明文保存在本机插件设置里。不修改会话记录、模型上下文或推理参数。"
+    }
+  },
+  "author": "qljiange",
+  "license": "MIT",
+  "homepage": "https://github.com/qljiange/pi-cot-translation",
+  "categories": ["productivity"],
+  "changelog": "1.0.0 — first public release: automatic translation of expanded reasoning rows, three channels (free Google, an added model, a custom OpenAI-compatible endpoint with your own key), per-row original/translation toggle, response cache, settings panel.",
+  "safetyNotes": "Sends the text of an expanded reasoning row to the channel you choose: Google translate (free), a model already configured in this app, or your own OpenAI-compatible endpoint. The custom API key is stored as plain text in the plugin settings file on this machine. No session record, model context or reasoning parameter is changed.",
+  "main": "main.js",
+  "renderer": "renderer/index.mjs",
+  "rendererActions": ["plugin.call"],
+  "rendererCallMethods": ["config", "toggle", "setConfig", "listModels", "translateStart", "translatePoll"],
+  "ui": {
+    "panel": "views/settings.html",
+    "title": { "en": "CoT Translation settings", "zh-CN": "思考翻译设置" },
+    "width": 760,
+    "height": 680
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "cotTranslation.toggle",
+        "title": "CoT Translation: Turn on or off",
+        "keywords": ["translation", "reasoning", "thinking", "翻译", "思考"]
+      },
+      {
+        "id": "cotTranslation.openSettings",
+        "title": "CoT Translation: Open settings",
+        "keywords": ["translation", "settings", "model", "翻译", "设置", "模型"]
+      },
+      {
+        "id": "cotTranslation.models",
+        "title": "CoT Translation: Show the active channel",
+        "keywords": ["translation", "model", "翻译", "模型"]
+      },
+      {
+        "id": "cotTranslation.clearCache",
+        "title": "CoT Translation: Clear translation cache",
+        "keywords": ["translation", "cache", "翻译", "缓存"]
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "Translate reasoning rows",
+        "description": "Off sends no translation request at all.",
+        "type": "boolean",
+        "default": true,
+        "scope": "plugin"
+      },
+      {
+        "key": "autoTranslateOnExpand",
+        "title": "Translate as soon as a row expands",
+        "description": "On translates without a click. Off waits for the row button.",
+        "type": "boolean",
+        "default": true,
+        "scope": "plugin"
+      },
+      {
+        "key": "mode",
+        "title": "Translation channel: free or paid",
+        "description": "free uses the Google translate endpoint with no key. existing uses a model already added in this app. custom uses your own OpenAI-compatible endpoint and key.",
+        "type": "select",
+        "default": "existing",
+        "enum": [
+          { "label": "Free - Google translate (no key)", "value": "free" },
+          { "label": "Paid - an added model (this app's key)", "value": "existing" },
+          { "label": "Paid - custom endpoint (your key)", "value": "custom" }
+        ],
+        "scope": "plugin"
+      },
+      {
+        "key": "modelKey",
+        "title": "Added model key (paid, existing channel)",
+        "description": "Pick a model in the settings panel. Empty means the app's default model.",
+        "type": "string",
+        "default": "",
+        "scope": "plugin"
+      },
+      {
+        "key": "customBaseUrl",
+        "title": "Custom endpoint base URL (paid, custom channel)",
+        "description": "OpenAI-compatible base URL. It must be one of the domains this plugin declares.",
+        "type": "select",
+        "default": "https://api.deepseek.com/v1",
+        "enum": [
+          { "label": "DeepSeek", "value": "https://api.deepseek.com/v1" },
+          { "label": "OpenAI", "value": "https://api.openai.com/v1" },
+          { "label": "Moonshot", "value": "https://api.moonshot.cn/v1" },
+          { "label": "SiliconFlow", "value": "https://api.siliconflow.cn/v1" },
+          { "label": "OpenRouter", "value": "https://openrouter.ai/api/v1" },
+          { "label": "Zhipu BigModel", "value": "https://open.bigmodel.cn/api/paas/v4" },
+          { "label": "Alibaba DashScope", "value": "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+          { "label": "Groq", "value": "https://api.groq.com/openai/v1" },
+          { "label": "Mistral", "value": "https://api.mistral.ai/v1" }
+        ],
+        "scope": "plugin"
+      },
+      {
+        "key": "customModelId",
+        "title": "Custom model ID (paid, custom channel)",
+        "description": "For example deepseek-chat, glm-4-flash or Qwen/Qwen3-8B.",
+        "type": "string",
+        "default": "deepseek-chat",
+        "scope": "plugin"
+      },
+      {
+        "key": "customApiKey",
+        "title": "Custom endpoint API key (paid, custom channel)",
+        "description": "Stored as plain text in this machine's plugin settings and sent only to the endpoint you selected.",
+        "type": "string",
+        "default": "",
+        "scope": "plugin"
+      },
+      {
+        "key": "targetLanguage",
+        "title": "Target language",
+        "description": "Language of the translation.",
+        "type": "select",
+        "default": "zh-CN",
+        "enum": [
+          { "label": "Simplified Chinese", "value": "zh-CN" },
+          { "label": "Traditional Chinese", "value": "zh-TW" },
+          { "label": "English", "value": "en" },
+          { "label": "Japanese", "value": "ja" },
+          { "label": "Korean", "value": "ko" },
+          { "label": "German", "value": "de" },
+          { "label": "French", "value": "fr" },
+          { "label": "Spanish", "value": "es" },
+          { "label": "Russian", "value": "ru" }
+        ],
+        "scope": "plugin"
+      },
+      {
+        "key": "maxChars",
+        "title": "Maximum characters per request (400-12000)",
+        "description": "Long reasoning is split at paragraph breaks. The free channel is capped at 1500.",
+        "type": "number",
+        "default": 4000,
+        "scope": "plugin"
+      },
+      {
+        "key": "minChars",
+        "title": "Shortest text to translate",
+        "description": "Shorter rows are skipped.",
+        "type": "number",
+        "default": 8,
+        "scope": "plugin"
+      },
+      {
+        "key": "settleMs",
+        "title": "Wait after expand (milliseconds, 0-10000)",
+        "description": "Lets streaming text settle before a request.",
+        "type": "number",
+        "default": 300,
+        "scope": "plugin"
+      },
+      {
+        "key": "growthPercent",
+        "title": "Retranslate growth threshold (percent)",
+        "description": "A translated row is not translated again until its text grows by this share.",
+        "type": "number",
+        "default": 25,
+        "scope": "plugin"
+      },
+      {
+        "key": "showOriginalFirst",
+        "title": "Show the original until the translation arrives",
+        "description": "Off switches to the translation as soon as it returns.",
+        "type": "boolean",
+        "default": false,
+        "scope": "plugin"
+      },
+      {
+        "key": "labelStyle",
+        "title": "Row control style",
+        "description": "compact shows the toggle button only, full adds a status label.",
+        "type": "select",
+        "default": "compact",
+        "enum": [
+          { "label": "Compact (button only)", "value": "compact" },
+          { "label": "Full (button and status)", "value": "full" }
+        ],
+        "scope": "plugin"
+      }
+    ]
+  },
+  "permissions": ["renderer.extension", "models.list", "agent.complete", "net.fetch", "ui.panel"],
+  "net": {
+    "domains": [
+      "translate.googleapis.com",
+      "api.openai.com",
+      "api.deepseek.com",
+      "api.moonshot.cn",
+      "api.siliconflow.cn",
+      "openrouter.ai",
+      "open.bigmodel.cn",
+      "dashscope.aliyuncs.com",
+      "api.groq.com",
+      "api.mistral.ai"
+    ]
+  },
+  "engines": {
+    "piDesktop": ">=0.20.1"
+  },
+  "activationEvents": ["onStartup", "onCommand:cotTranslation.toggle", "onCommand:cotTranslation.openSettings"]
+}

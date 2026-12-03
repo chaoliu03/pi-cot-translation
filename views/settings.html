@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="pi-plugin-chrome" content="v2" />
+    <title>CoT Translation</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #ffffff;
+        --surface: #f7f8fa;
+        --line: color-mix(in oklab, #1a1c1f 12%, transparent);
+        --fg: #1a1c1f;
+        --muted: #5d6577;
+        --accent: #3b82f6;
+        --ok: #15803d;
+        --warn: #b45309;
+      }
+      :root[data-base="dark"] {
+        color-scheme: dark;
+        --bg: #181818;
+        --surface: #212121;
+        --line: color-mix(in oklab, #ffffff 12%, transparent);
+        --fg: #f4f4f5;
+        --muted: #a1a1aa;
+        --accent: #60a5fa;
+        --ok: #4ade80;
+        --warn: #fbbf24;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: var(--pi-plugin-titlebar-height, 46px) 18px 24px;
+        background: var(--bg);
+        color: var(--fg);
+        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      h1 { margin: 0 0 4px; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+      h2 { margin: 18px 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+      p.hint { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+      section { border: 1px solid var(--line); border-radius: 12px; padding: 14px; background: var(--surface); }
+      section + section { margin-top: 12px; }
+      label.row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+      label.row > span:first-child { flex: 1; min-width: 0; }
+      .field { display: grid; gap: 4px; margin: 8px 0; }
+      .field > span { color: var(--muted); font-size: 12px; }
+      input[type="text"], input[type="password"], input[type="number"], select {
+        width: 100%; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--line);
+        background: var(--bg); color: var(--fg); font: inherit;
+      }
+      input[type="radio"], input[type="checkbox"] { margin: 0; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+      footer { position: sticky; bottom: 0; margin-top: 16px; padding: 12px 0 0; background: var(--bg); display: flex; align-items: center; gap: 12px; }
+      button.primary { padding: 8px 16px; border: 0; border-radius: 9px; background: var(--accent); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+      button.ghost { padding: 7px 12px; border: 1px solid var(--line); border-radius: 9px; background: transparent; color: var(--fg); font: inherit; cursor: pointer; }
+      button:disabled { opacity: .55; cursor: default; }
+      #status, #testStatus { font-size: 12px; color: var(--muted); }
+      #status.ok { color: var(--ok); }
+      #status.warn, #testStatus.warn { color: var(--warn); }
+      .hidden { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <h1 data-i18n="title"></h1>
+    <p class="hint" data-i18n="hint"></p>
+
+    <section>
+      <h2 data-i18n="channelHead"></h2>
+      <label class="row"><input type="radio" name="mode" value="free" /><span data-i18n="modeFree"></span></label>
+      <label class="row"><input type="radio" name="mode" value="existing" /><span data-i18n="modeExisting"></span></label>
+      <label class="row"><input type="radio" name="mode" value="custom" /><span data-i18n="modeCustom"></span></label>
+    </section>
+
+    <section id="existingBox">
+      <h2 data-i18n="existingHead"></h2>
+      <div class="field">
+        <span data-i18n="modelLabel"></span>
+        <select id="modelKey"></select>
+      </div>
+      <p class="hint" data-i18n="existingHint"></p>
+    </section>
+
+    <section id="customBox">
+      <h2 data-i18n="customHead"></h2>
+      <div class="grid">
+        <div class="field">
+          <span data-i18n="baseUrlLabel"></span>
+          <select id="customBaseUrl"></select>
+        </div>
+        <div class="field">
+          <span data-i18n="modelIdLabel"></span>
+          <input id="customModelId" type="text" />
+        </div>
+      </div>
+      <div class="field">
+        <span data-i18n="apiKeyLabel"></span>
+        <input id="customApiKey" type="password" autocomplete="off" />
+      </div>
+      <button id="test" class="ghost" type="button" data-i18n="test"></button>
+      <span id="testStatus"></span>
+    </section>
+
+    <section>
+      <h2 data-i18n="behaviorHead"></h2>
+      <label class="row"><input type="checkbox" id="enabled" /><span data-i18n="enabledLabel"></span></label>
+      <label class="row"><input type="checkbox" id="autoTranslateOnExpand" /><span data-i18n="autoLabel"></span></label>
+      <label class="row"><input type="checkbox" id="showOriginalFirst" /><span data-i18n="originalFirstLabel"></span></label>
+      <div class="grid">
+        <div class="field">
+          <span data-i18n="languageLabel"></span>
+          <select id="targetLanguage"></select>
+        </div>
+        <div class="field">
+          <span data-i18n="styleLabel"></span>
+          <select id="labelStyle"></select>
+        </div>
+        <div class="field">
+          <span data-i18n="maxCharsLabel"></span>
+          <input id="maxChars" type="number" min="400" max="12000" step="100" />
+        </div>
+        <div class="field">
+          <span data-i18n="minCharsLabel"></span>
+          <input id="minChars" type="number" min="1" max="2000" step="1" />
+        </div>
+        <div class="field">
+          <span data-i18n="settleLabel"></span>
+          <input id="settleMs" type="number" min="0" max="10000" step="50" />
+        </div>
+        <div class="field">
+          <span data-i18n="growthLabel"></span>
+          <input id="growthPercent" type="number" min="0" max="100" step="5" />
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <button id="save" class="primary" type="button" data-i18n="save"></button>
+      <button id="reload" class="ghost" type="button" data-i18n="reload"></button>
+      <span id="status"></span>
+    </footer>
+
+    <script>
+      const COPY = {
+        en: {
+          title: "CoT Translation",
+          hint: "An expanded reasoning row translates itself. Choose the channel and model here. The composer keeps only the translate toggle.",
+          channelHead: "Channel",
+          modeFree: "Free - Google translate (no key, no model quota)",
+          modeExisting: "Paid - a model already added to this app (uses the app key)",
+          modeCustom: "Paid - custom endpoint (your own key)",
+          existingHead: "Added models",
+          modelLabel: "Model",
+          existingHint: "The list comes from the models added in this app. Default means the app default model.",
+          customHead: "Custom endpoint (OpenAI compatible)",
+          baseUrlLabel: "Base URL",
+          modelIdLabel: "Model ID",
+          apiKeyLabel: "API key",
+          test: "Test connection",
+          testing: "Testing…",
+          testOk: "Connected (HTTP {status})",
+          testFail: "Failed (HTTP {status}) {body}",
+          testFailNoStatus: "Failed: {message}",
+          testNeedModel: "Enter a model ID first",
+          behaviorHead: "Behaviour",
+          enabledLabel: "Translate reasoning rows",
+          autoLabel: "Translate as soon as a row expands",
+          originalFirstLabel: "Keep the original until the translation arrives",
+          languageLabel: "Target language",
+          styleLabel: "Row control style",
+          maxCharsLabel: "Max characters per request",
+          minCharsLabel: "Shortest text to translate",
+          settleLabel: "Wait after expand (ms)",
+          growthLabel: "Retranslate threshold (%)",
+          save: "Save settings",
+          reload: "Reload",
+          saving: "Saving…",
+          saved: "Saved. It applies in the chat window within about 7 seconds.",
+          saveFailed: "Save failed: {message}",
+          loadFailed: "Load failed: {message}",
+          toastSaved: "CoT Translation settings saved",
+          defaultModel: "Default model (app setting)",
+          modelCount: "{count} available",
+          styleCompact: "Compact (button only)",
+          styleFull: "Full (button and status)"
+        },
+        "zh-CN": {
+          title: "思考翻译",
+          hint: "思考行展开即自动翻译。这里选择通道与模型，输入框只保留翻译开关。",
+          channelHead: "翻译通道",
+          modeFree: "免费 · Google 翻译（无需 key，不耗模型额度）",
+          modeExisting: "付费 · 已添加的模型（用应用里的 key）",
+          modeCustom: "付费 · 自定义接口（填自己的 key）",
+          existingHead: "已添加的模型",
+          modelLabel: "模型",
+          existingHint: "列表来自本应用已添加的模型。选「默认」时用应用的默认模型。",
+          customHead: "自定义接口（OpenAI 兼容）",
+          baseUrlLabel: "接口基址",
+          modelIdLabel: "模型 ID",
+          apiKeyLabel: "API Key",
+          test: "测试连接",
+          testing: "测试中…",
+          testOk: "连接成功（HTTP {status}）",
+          testFail: "失败（HTTP {status}）{body}",
+          testFailNoStatus: "失败：{message}",
+          testNeedModel: "先填模型 ID",
+          behaviorHead: "翻译行为",
+          enabledLabel: "总开关",
+          autoLabel: "展开即自动翻译",
+          originalFirstLabel: "先显示原文，译文就绪后再切换",
+          languageLabel: "目标语言",
+          styleLabel: "行内控件样式",
+          maxCharsLabel: "单段最大字符数",
+          minCharsLabel: "最短翻译长度",
+          settleLabel: "展开后等待毫秒数",
+          growthLabel: "重新翻译阈值（%）",
+          save: "保存设置",
+          reload: "重新读取",
+          saving: "保存中…",
+          saved: "已保存。返回对话后生效，最长约 7 秒。",
+          saveFailed: "保存失败：{message}",
+          loadFailed: "读取失败：{message}",
+          toastSaved: "思考翻译设置已保存",
+          defaultModel: "默认模型（应用设置）",
+          modelCount: "{count} 个可用",
+          styleCompact: "紧凑（只显示按钮）",
+          styleFull: "完整（按钮 + 状态）"
+        }
+      };
+
+      const LANGUAGES = [
+        { value: "zh-CN", label: "简体中文" },
+        { value: "zh-TW", label: "繁體中文" },
+        { value: "en", label: "English" },
+        { value: "ja", label: "日本語" },
+        { value: "ko", label: "한국어" },
+        { value: "de", label: "Deutsch" },
+        { value: "fr", label: "Français" },
+        { value: "es", label: "Español" },
+        { value: "ru", label: "Русский" }
+      ];
+
+      const ENDPOINTS = [
+        "https://api.deepseek.com/v1",
+        "https://api.openai.com/v1",
+        "https://api.moonshot.cn/v1",
+        "https://api.siliconflow.cn/v1",
+        "https://openrouter.ai/api/v1",
+        "https://open.bigmodel.cn/api/paas/v4",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "https://api.groq.com/openai/v1",
+        "https://api.mistral.ai/v1"
+      ];
+
+      const BOOLEAN_FIELDS = ["enabled", "autoTranslateOnExpand", "showOriginalFirst"];
+      const NUMBER_FIELDS = ["maxChars", "minChars", "settleMs", "growthPercent"];
+      const STRING_FIELDS = ["modelKey", "customBaseUrl", "customModelId", "customApiKey", "targetLanguage", "labelStyle"];
+
+      const bridge = window.pluginBridge;
+      const $ = (id) => document.getElementById(id);
+      let locale = "en";
+      let settings = {};
+      let modelCount = 0;
+
+      const t = (key, values) => {
+        const table = COPY[locale] || COPY.en;
+        const template = String(table[key] ?? COPY.en[key] ?? key);
+        return template.replace(/\{(\w+)\}/g, (whole, name) =>
+          Object.prototype.hasOwnProperty.call(values || {}, name) ? String(values[name]) : whole
+        );
+      };
+
+      function invoke(method, payload) {
+        if (!bridge?.invoke) throw new Error("pluginBridge unavailable");
+        return bridge.invoke(method, payload);
+      }
+
+      function setStatus(text, tone) {
+        const node = $("status");
+        node.textContent = text || "";
+        node.className = tone || "";
+      }
+
+      function applyAppearance(appearance) {
+        const base = appearance?.base;
+        document.documentElement.dataset.base =
+          base === "light" || base === "dark"
+            ? base
+            : window.matchMedia("(prefers-color-scheme: light)").matches
+              ? "light"
+              : "dark";
+        const next = typeof appearance?.locale === "string" && appearance.locale ? appearance.locale : "en";
+        locale = next.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+        document.documentElement.lang = locale;
+        translateCopy();
+      }
+
+      function translateCopy() {
+        for (const node of document.querySelectorAll("[data-i18n]")) {
+          const key = node.getAttribute("data-i18n");
+          node.textContent = t(key);
+        }
+        $("modelKey").querySelectorAll("option")[0].textContent = t("defaultModel");
+        $("labelStyle").options[0].textContent = t("styleCompact");
+        $("labelStyle").options[1].textContent = t("styleFull");
+        renderModelCount();
+      }
+
+      function renderModelCount() {
+        const label = document.querySelector('[data-i18n="modelLabel"]');
+        if (label) label.textContent = `${t("modelLabel")} · ${t("modelCount", { count: modelCount })}`;
+      }
+
+      function fillSelect(select, entries, selected) {
+        select.textContent = "";
+        for (const entry of entries) {
+          const option = document.createElement("option");
+          option.value = entry.value;
+          option.textContent = entry.label;
+          select.append(option);
+        }
+        select.value = entries.some((entry) => entry.value === selected) ? selected : entries[0]?.value ?? "";
+      }
+
+      function currentMode() {
+        return document.querySelector('input[name="mode"]:checked')?.value || "existing";
+      }
+
+      function syncModeBoxes() {
+        $("existingBox").classList.toggle("hidden", currentMode() !== "existing");
+        $("customBox").classList.toggle("hidden", currentMode() !== "custom");
+      }
+
+      function fillModels(models, selected) {
+        const select = $("modelKey");
+        select.textContent = "";
+        const fallback = document.createElement("option");
+        fallback.value = "";
+        fallback.textContent = t("defaultModel");
+        select.append(fallback);
+        const list = Array.isArray(models) ? models : [];
+        for (const model of list) {
+          const option = document.createElement("option");
+          option.value = model.key;
+          option.textContent = model.name && model.name !== model.key ? `${model.name} · ${model.key}` : model.key;
+          select.append(option);
+        }
+        select.value = list.some((model) => model.key === selected) ? selected : "";
+        modelCount = list.length;
+        renderModelCount();
+      }
+
+      function readForm() {
+        const patch = { mode: currentMode() };
+        for (const key of BOOLEAN_FIELDS) patch[key] = Boolean($(key).checked);
+        for (const key of NUMBER_FIELDS) {
+          const value = Number($(key).value);
+          if (Number.isFinite(value)) patch[key] = value;
+        }
+        for (const key of STRING_FIELDS) patch[key] = String($(key).value ?? "").trim();
+        return patch;
+      }
+
+      function writeForm(next) {
+        settings = next || {};
+        const mode = ["free", "existing", "custom"].includes(settings.mode) ? settings.mode : "existing";
+        for (const radio of document.querySelectorAll('input[name="mode"]')) radio.checked = radio.value === mode;
+        for (const key of BOOLEAN_FIELDS) $(key).checked = Boolean(settings[key]);
+        for (const key of NUMBER_FIELDS) $(key).value = settings[key] ?? "";
+        for (const key of STRING_FIELDS) $(key).value = settings[key] ?? "";
+        fillSelect($("targetLanguage"), LANGUAGES, settings.targetLanguage || "zh-CN");
+        fillSelect($("labelStyle"), [
+          { value: "compact", label: t("styleCompact") },
+          { value: "full", label: t("styleFull") }
+        ], settings.labelStyle || "compact");
+        fillSelect($("customBaseUrl"), ENDPOINTS.map((url) => ({ value: url, label: url })), settings.customBaseUrl || ENDPOINTS[0]);
+        syncModeBoxes();
+      }
+
+      async function load() {
+        setStatus(t("testing"));
+        try {
+          const [raw, models] = await Promise.all([invoke("plugin.getSettings"), invoke("models.list")]);
+          writeForm(raw || {});
+          fillModels(models, String(raw?.modelKey || ""));
+          setStatus("");
+        } catch (error) {
+          setStatus(t("loadFailed", { message: error?.message || error }), "warn");
+        }
+      }
+
+      async function save() {
+        const button = $("save");
+        button.disabled = true;
+        setStatus(t("saving"));
+        try {
+          const patch = readForm();
+          await invoke("plugin.setSettings", patch);
+          writeForm({ ...settings, ...patch });
+          setStatus(t("saved"), "ok");
+          await invoke("ui.showToast", { message: t("toastSaved") }).catch(() => {});
+        } catch (error) {
+          setStatus(t("saveFailed", { message: error?.message || error }), "warn");
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      async function testCustom() {
+        const baseUrl = $("customBaseUrl").value.replace(/\/+$/, "");
+        const model = $("customModelId").value.trim();
+        const apiKey = $("customApiKey").value.trim();
+        const node = $("testStatus");
+        node.className = "";
+        if (!model) {
+          node.textContent = t("testNeedModel");
+          return;
+        }
+        node.textContent = t("testing");
+        try {
+          const response = await invoke("net.fetch", {
+            url: `${baseUrl}/chat/completions`,
+            method: "POST",
+            headers: { "content-type": "application/json; charset=utf-8", authorization: `Bearer ${apiKey}` },
+            body: JSON.stringify({ model, temperature: 0, max_tokens: 24, messages: [{ role: "user", content: "Say OK" }] }),
+            timeoutMs: 30000
+          });
+          const status = Number(response?.status ?? 0);
+          const body = String(response?.bodyText ?? "").slice(0, 160);
+          if (status >= 200 && status < 300) {
+            node.textContent = t("testOk", { status });
+          } else {
+            node.textContent = t("testFail", { status, body });
+            node.className = "warn";
+          }
+        } catch (error) {
+          node.textContent = t("testFailNoStatus", { message: error?.message || error });
+          node.className = "warn";
+        }
+      }
+
+      for (const radio of document.querySelectorAll('input[name="mode"]')) {
+        radio.addEventListener("change", syncModeBoxes);
+      }
+      $("save").addEventListener("click", save);
+      $("reload").addEventListener("click", load);
+      $("test").addEventListener("click", testCustom);
+
+      fillSelect($("labelStyle"), [
+        { value: "compact", label: t("styleCompact") },
+        { value: "full", label: t("styleFull") }
+      ], "compact");
+      fillSelect($("targetLanguage"), LANGUAGES, "zh-CN");
+      fillSelect($("customBaseUrl"), ENDPOINTS.map((url) => ({ value: url, label: url })), ENDPOINTS[0]);
+      translateCopy();
+
+      bridge?.on?.("appearance:changed", applyAppearance);
+      invoke("app.getAppearance").then(applyAppearance).catch(() => applyAppearance(null));
+      load();
+    </script>
+  </body>
+</html>
