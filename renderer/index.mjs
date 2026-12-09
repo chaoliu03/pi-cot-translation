@@ -16,6 +16,9 @@ const VIEW_CLASS = "ctic-show-trans";
 const POLL_MS = 800;
 const SCAN_MS = 600;
 const CONFIG_EVERY = 12;
+const FINAL_SETTLE_MS = 2000;
+const RETRY_PARTIAL_MS = 3000;
+const MAX_RETRIES_PER_TEXT = 3;
 
 const FALLBACK_CONFIG = Object.freeze({
   enabled: true,
@@ -140,7 +143,7 @@ function ensureUi(body, record) {
       return;
     }
     const value = sourceText(body);
-    if (value.length >= config.minChars) void startTranslation(body, record, value, true);
+    if (value.length >= config.minChars) void startTranslation(body, record, value, true, true);
   });
   const status = document.createElement("span");
   status.className = "ctic-status";
@@ -153,6 +156,13 @@ function ensureUi(body, record) {
   record.wrap = wrap;
   record.bodyEl = body;
   syncToggle(record);
+}
+
+/** Everything up to and including the last blank-line separator: the finished part. */
+function closedPart(value) {
+  const source = String(value || "");
+  const match = /([\s\S]*)\n\s*\n[\s\S]*$/.exec(source);
+  return match ? match[1].trim() : "";
 }
 
 function renderTranslation(record, translated) {
@@ -168,15 +178,16 @@ function renderTranslation(record, translated) {
   showTranslation(record, !config.showOriginalFirst);
 }
 
-async function startTranslation(body, record, value, manual) {
+async function startTranslation(body, record, value, manual, final) {
   record.state = "running";
-  record.translatedFor = value;
+  record.requestedFor = value;
+  record.requestedFinal = final === true;
   record.failedFor = "";
   setStatus(record, "翻译中…");
   syncToggle(record);
   let started;
   try {
-    started = await call("translateStart", { text: value, manual });
+    started = await call("translateStart", { text: value, manual, final: final === true });
   } catch (error) {
     record.state = "error";
     record.failedFor = value;
@@ -194,10 +205,29 @@ async function startTranslation(body, record, value, manual) {
     syncToggle(record);
     return;
   }
+  if (!started.jobId) {
+    // Nothing finished yet: wait for the next paragraph boundary instead of polling.
+    record.state = "idle";
+    record.pendingAt = Date.now();
+    setStatus(record, "");
+    syncToggle(record);
+    return;
+  }
   // One job can feed several rows, so a run is keyed locally, never by job id.
   for (const [runId, entry] of running) if (entry.record === record) running.delete(runId);
   running.set(`run-${(runSeq += 1)}`, { jobId: started.jobId, record });
   ensurePolling();
+}
+
+/** Count failed/completed attempts for one text snapshot, capping silent retries. */
+function noteAttempt(record, value) {
+  if (record.retryFor === value) {
+    record.retryCount = (record.retryCount || 0) + 1;
+  } else {
+    record.retryFor = value;
+    record.retryCount = 1;
+  }
+  return record.retryCount;
 }
 
 async function poll() {
@@ -213,12 +243,38 @@ async function poll() {
     if (result?.status === "running") continue;
     running.delete(runId);
     if (!record.toggle || !record.toggle.isConnected) continue;
-    if (result?.status === "done" && typeof result.translated === "string") {
-      renderTranslation(record, result.translated);
+    const snapshot = record.requestedFor || "";
+    if (result?.status === "done" && typeof result.translation === "string") {
+      renderTranslation(record, result.translation);
+      const missing = Number(result.missing || 0);
+      if (missing === 0) {
+        if (record.requestedFinal === true) {
+          record.finalFor = snapshot;
+          record.failedFor = "";
+        } else {
+          record.closedFor = closedPart(snapshot);
+        }
+      } else {
+        const attempts = noteAttempt(record, snapshot);
+        if (attempts >= MAX_RETRIES_PER_TEXT) {
+          setStatus(record, `${missing} 段未翻译（已停止自动重试）`);
+        } else {
+          record.cooldownUntil = Date.now() + RETRY_PARTIAL_MS;
+          setStatus(record, `还有 ${missing} 段待翻`);
+        }
+      }
     } else if (result?.status === "error") {
-      record.state = "error";
-      record.failedFor = record.translatedFor;
-      setStatus(record, `失败：${result.error || "unknown"}`, "error");
+      const retryAfter = Number(result.retryAfterMs || 0);
+      const attempts = noteAttempt(record, snapshot);
+      if (retryAfter > 0 && attempts < MAX_RETRIES_PER_TEXT) {
+        record.state = "idle";
+        record.cooldownUntil = Date.now() + retryAfter;
+        setStatus(record, `限流冷却 ${Math.ceil(retryAfter / 1000)} 秒后重试`, "error");
+      } else {
+        record.state = "error";
+        record.failedFor = snapshot;
+        setStatus(record, `失败：${result.error || "unknown"}`, "error");
+      }
       syncToggle(record);
     } else {
       record.state = "idle";
@@ -246,26 +302,46 @@ function scan() {
     if (!isOpen(row)) continue;
     const body = bodyOf(row);
     if (!body) continue;
-    const record = records.get(body) || { state: "idle", pendingText: "", pendingAt: 0, translatedFor: "", failedFor: "" };
+    const record =
+      records.get(body) || {
+        state: "idle",
+        pendingText: "",
+        pendingAt: 0,
+        failedFor: "",
+        retryFor: "",
+        retryCount: 0,
+        closedFor: "",
+        finalFor: "",
+        cooldownUntil: 0,
+      };
     records.set(body, record);
     ensureUi(body, record);
     const value = sourceText(body);
     if (value.length < config.minChars) continue;
     if (record.state === "running") continue;
-    if (record.translatedFor === value) continue;
+    if (record.cooldownUntil && Date.now() < record.cooldownUntil) continue;
+    if (record.finalFor === value) continue;
     if (record.failedFor === value) continue;
-    if (record.translatedFor) {
-      const growth = value.length - record.translatedFor.length;
-      if (growth < (record.translatedFor.length * config.growthPercent) / 100) continue;
-    }
+    if (record.retryFor === value && (record.retryCount || 0) >= MAX_RETRIES_PER_TEXT) continue;
     if (!config.autoTranslateOnExpand) continue;
     if (record.pendingText !== value) {
       record.pendingText = value;
       record.pendingAt = Date.now();
       continue;
     }
-    if (Date.now() - record.pendingAt < config.settleMs) continue;
-    void startTranslation(body, record, value, false);
+    const stable = Date.now() - record.pendingAt;
+    if (stable < config.settleMs) continue;
+    // The row stopped moving: finish the tail paragraph too.
+    if (stable >= FINAL_SETTLE_MS) {
+      void startTranslation(body, record, value, false, true);
+      continue;
+    }
+    // Still streaming: only finished paragraphs, and only once they grew enough.
+    const closed = closedPart(value);
+    if (closed === "" || closed === record.closedFor) continue;
+    const growth = closed.length - String(record.closedFor || "").length;
+    if (record.closedFor && growth < (record.closedFor.length * config.growthPercent) / 100) continue;
+    void startTranslation(body, record, value, false, false);
   }
 }
 

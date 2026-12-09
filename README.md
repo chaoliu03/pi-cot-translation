@@ -5,12 +5,13 @@ Read the model's reasoning (thinking) rows in your own language. A row that you 
 ## What it does
 
 - Watches expanded reasoning rows only. A collapsed row is never read.
-- Waits for the text to settle (default 300 ms), then sends it to the channel you chose.
+- Translates per finished paragraph, so a streaming row only pays for the text that is new.
+- Sends a still-growing row only its finished paragraphs; the tail waits for the text to rest (default 2 s).
+- Batches up to four short paragraphs into one request and caches paragraph by paragraph.
+- Rejects an answer that only echoes the source or ignores the target script.
+- A paragraph already written in the target language is kept as is, with no request.
+- Retries 429/5xx with backoff, then holds a cool-down instead of hammering the channel.
 - Shows the translation inside the row and switches the button to "original".
-- Splits long reasoning at paragraph breaks, then joins the parts in order.
-- Caches the translation per source text, language and channel, so a repeated expand costs nothing.
-- Merges identical text still in flight into one request instead of racing one per row.
-- Skips a retranslation until the row text grows past a configurable share (default 25%).
 - Settings live in the plugin panel. The composer keeps one small toggle.
 
 ## Channels
@@ -59,12 +60,13 @@ Network access is limited to the ten declared domains.
 ## 功能
 
 - 只处理已展开的思考行。折叠行不读取。
-- 等文本稳定（默认 300 毫秒）后发给你选的通道。
+- 按「已完成的段落」翻译，流式过程中只为新增文字付费。
+- 增长中的行只送已完成段落，尾段等文本停稳（默认 2 秒）后再补。
+- 短段落最多 4 条合并为一次请求，缓存以段落为单位而不是整行。
+- 只回显原文、或语言与目标不符的译文直接丢弃，不会显示。
+- 已经是目标语言的段落原样保留，不发请求。
+- 429/5xx 分级退避重试，随后进入冷却，避免持续打爆通道。
 - 译文显示在行内，按钮切换为「原文」。
-- 长思考按段落切段翻译，再按顺序拼接。
-- 译文按原文、语言与通道缓存，重复展开不再请求。
-- 同一段仍在上一次请求中的文本会合并为一次请求，不会一行发一次。
-- 文本增长超过阈值（默认 25%）才重新翻译。
 - 配置在插件面板里。输入框只保留一个小开关。
 
 ## 通道

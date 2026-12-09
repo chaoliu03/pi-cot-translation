@@ -28,7 +28,10 @@ const DEFAULTS = Object.freeze({
 const MODES = new Set(["free", "existing", "custom"]);
 const JOB_TTL_MS = 120000;
 const GOOGLE_LIMIT = 1500;
-const CHUNK_HARD_LIMIT = 200;
+const CACHE_LIMIT = 400;
+const BATCH_UNITS = 4;
+const BATCH_UNIT_CHARS = 160;
+const RETRY_MAX = 2;
 
 const cache = new Map();
 const jobs = new Map();
@@ -107,67 +110,208 @@ function hash(value) {
   return (h >>> 0).toString(36);
 }
 
-/** Split on paragraph boundaries, then hard-cut oversized paragraphs. */
-function splitChunks(value, limit) {
-  const chunks = [];
-  let current = "";
-  const push = (piece) => {
-    if (!piece.trim()) return;
-    if (current && current.length + piece.length + 2 > limit) {
-      chunks.push(current);
-      current = "";
-    }
-    current = current ? `${current}\n\n${piece}` : piece;
-  };
-  for (const part of value.split(/\n{2,}/)) {
-    if (part.length <= limit) {
-      push(part);
-      continue;
-    }
-    let rest = part;
-    while (rest.length > limit) {
-      let cut = rest.lastIndexOf(" ", limit);
-      if (cut < limit * 0.5) cut = limit;
-      push(rest.slice(0, cut));
-      rest = rest.slice(cut).replace(/^\s+/, "");
-    }
-    push(rest);
-  }
-  if (current) chunks.push(current);
-  return chunks.slice(0, CHUNK_HARD_LIMIT);
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function systemPrompt(language) {
+function httpError(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+function normalize(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** Cut one oversized paragraph at a space so a single paragraph still fits a request. */
+function hardCut(value, limit) {
+  if (value.length <= limit) return [value];
+  const pieces = [];
+  let rest = value;
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf(" ", limit);
+    if (cut < limit * 0.5) cut = limit;
+    pieces.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) pieces.push(rest);
+  return pieces.filter(Boolean);
+}
+
+/**
+ * Reasoning arrives as growing text, so it is split into paragraph units and a
+ * row only pays for the paragraphs that are new. The last paragraph is still
+ * being written: it is sent once its blank-line separator has landed, or when
+ * the caller reports the text as final.
+ */
+function splitUnits(value) {
+  const source = String(value ?? "").replace(/\r\n?/g, "\n");
+  const ended = /\n\s*\n\s*$/.test(source);
+  const parts = source
+    .split(/\n{2,}/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  const last = parts.length - 1;
+  return parts.map((part, index) => ({ text: part, closed: ended || index < last }));
+}
+
+
+function channelSignature(config) {
+  return [config.mode, config.targetLanguage, config.modelKey, config.customBaseUrl, config.customModelId].join("\u0000");
+}
+
+function unitKey(config, value) {
+  return hash(`${channelSignature(config)}\u0000${value}`);
+}
+
+function remember(key, value) {
+  cache.set(key, value);
+  while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+}
+
+/** Assemble the row: translated units where they exist, original text elsewhere. */
+function assemble(units, config) {
+  let translated = 0;
+  const parts = units.map((unit) => {
+    const hit = cache.get(unitKey(config, unit.text));
+    if (typeof hit === "string") {
+      translated += 1;
+      return hit;
+    }
+    return unit.text;
+  });
+  return { translation: parts.join("\n\n"), total: units.length, translated };
+}
+
+const SCRIPT_TESTS = Object.freeze({
+  "zh-CN": { re: /[\u3400-\u9fff]/g, min: 1 },
+  "zh-TW": { re: /[\u3400-\u9fff]/g, min: 1 },
+  ja: { re: /[\u3040-\u30ff\u3400-\u9fff]/g, min: 1 },
+  ko: { re: /[\uac00-\ud7af]/g, min: 1 },
+  ru: { re: /[\u0400-\u04ff]/g, min: 1 },
+  en: { re: /[A-Za-z]/g, min: 2 },
+  de: { re: /[A-Za-z]/g, min: 2 },
+  fr: { re: /[A-Za-z]/g, min: 2 },
+  es: { re: /[A-Za-z]/g, min: 2 },
+});
+
+/** Reject an echoed source, an empty answer and text in the wrong script. */
+function looksTranslated(value, source, language) {
+  const out = String(value ?? "").trim();
+  if (!out) return false;
+  if (normalize(out) === normalize(source)) return false;
+  const test = SCRIPT_TESTS[language] || SCRIPT_TESTS["zh-CN"];
+  const hits = out.match(test.re);
+  return Boolean(hits) && hits.length >= test.min;
+}
+
+const TARGET_SCRIPTS = Object.freeze({
+  "zh-CN": /[\u3400-\u9fff]/g,
+  "zh-TW": /[\u3400-\u9fff]/g,
+  ja: /[\u3040-\u30ff\u3400-\u9fff]/g,
+  ko: /[\uac00-\ud7af]/g,
+  ru: /[\u0400-\u04ff]/g,
+  en: /[A-Za-z]/g,
+  de: /[A-Za-z]/g,
+  fr: /[A-Za-z]/g,
+  es: /[A-Za-z]/g,
+});
+
+/** True when the paragraph is already mostly in the target script. */
+function alreadyInTarget(value, language) {
+  const source = String(value ?? "");
+  const re = TARGET_SCRIPTS[language] || TARGET_SCRIPTS["zh-CN"];
+  const hits = (source.match(re) || []).length;
+  if (hits === 0) return false;
+  const letters = (source.match(/[A-Za-z\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff]/g) || []).length;
+  if (letters === 0) return false;
+  return hits / letters > 0.6;
+}
+
+function batchPrompt(language) {
   return [
     "You translate an AI assistant's internal reasoning notes.",
-    `Translate the user's text into ${language}.`,
-    "Preserve the meaning exactly and keep the note style.",
-    "Keep Markdown, code blocks, commands, file paths, identifiers, numbers and URLs unchanged.",
-    "Write no heading, note, prefix or explanation. Output only the translation.",
+    `Translate every item into ${language}.`,
+    'Answer with JSON only: {"items":[{"id":1,"text":"..."}]}, every id exactly once and in order.',
+    "Never return an empty text and never repeat an item unchanged.",
+    "Keep Markdown, code, commands, file paths, identifiers, numbers and URLs unchanged.",
+    "Put no heading, note, prefix or explanation inside text.",
   ].join(" ");
+}
+
+function parseItems(raw) {
+  let body = String(raw ?? "").trim();
+  if (!body) return null;
+  body = body.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const attempts = [body];
+  const braceStart = body.indexOf("{");
+  const braceEnd = body.lastIndexOf("}");
+  if (braceStart !== -1 && braceEnd > braceStart) attempts.push(body.slice(braceStart, braceEnd + 1));
+  const bracketStart = body.indexOf("[");
+  const bracketEnd = body.lastIndexOf("]");
+  if (bracketStart !== -1 && bracketEnd > bracketStart) attempts.push(body.slice(bracketStart, bracketEnd + 1));
+  for (const attempt of attempts) {
+    let parsed;
+    try {
+      parsed = JSON.parse(attempt);
+    } catch {
+      continue;
+    }
+    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed?.items)) return parsed.items;
+    if (Array.isArray(parsed?.translations)) return parsed.translations;
+    if (parsed && typeof parsed === "object") {
+      const rows = Object.keys(parsed)
+        .filter((key) => typeof parsed[key] === "string")
+        .map((key) => ({ id: key, text: parsed[key] }));
+      if (rows.length > 0) return rows;
+    }
+  }
+  return null;
+}
+
+function itemsById(list) {
+  const map = new Map();
+  if (!Array.isArray(list)) return map;
+  list.forEach((row, index) => {
+    if (!row || typeof row !== "object") return;
+    const value = row.text ?? row.translation ?? row.translated ?? row.value;
+    if (typeof value !== "string") return;
+    map.set(String(row.id ?? index + 1), value.trim());
+  });
+  return map;
 }
 
 async function googleTranslate(value, language) {
   const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(language)}&dt=t&q=${encodeURIComponent(value)}`;
   const response = await pi.net.fetch({ url, method: "GET", timeoutMs: 20000 });
   const status = Number(response?.status ?? 0);
-  if (status === 429) throw new Error("Google 免费翻译限流（429），稍后重试或改用付费模型");
-  if (status < 200 || status >= 300) throw new Error(`Google 翻译失败（HTTP ${status}）`);
+  if (status === 429) throw httpError(429, "Google 免费翻译限流（429），稍后重试或改用付费模型");
+  if (status < 200 || status >= 300) throw httpError(status, `Google 翻译失败（HTTP ${status}）`);
   let parsed;
   try {
     parsed = JSON.parse(String(response?.bodyText ?? ""));
   } catch {
-    throw new Error("Google 翻译返回内容无法解析");
+    throw httpError(status, "Google 翻译返回内容无法解析");
   }
   const segments = Array.isArray(parsed?.[0]) ? parsed[0] : [];
   const joined = segments.map((part) => (Array.isArray(part) ? String(part[0] ?? "") : "")).join("").trim();
-  if (!joined) throw new Error("Google 翻译返回空译文");
+  if (!joined) throw httpError(status, "Google 翻译返回空译文");
   return joined;
 }
 
-async function customTranslate(value, config) {
-  if (!config.customApiKey) throw new Error("自定义接口缺少 API Key，请在插件设置里填写");
-  if (!config.customModelId) throw new Error("自定义接口缺少模型 ID");
+async function googleTranslateUnit(value, config) {
+  const pieces = hardCut(value, Math.min(GOOGLE_LIMIT, config.maxChars));
+  const out = [];
+  for (const piece of pieces) out.push(await googleTranslate(piece, config.targetLanguage));
+  return out.join("\n\n");
+}
+
+async function customTranslateGroup(values, config) {
+  if (!config.customApiKey) throw httpError(401, "自定义接口缺少 API Key，请在插件设置里填写");
+  if (!config.customModelId) throw httpError(500, "自定义接口缺少模型 ID");
+  const items = values.map((value, index) => ({ id: index + 1, text: value }));
   const response = await pi.net.fetch({
     url: `${config.customBaseUrl}/chat/completions`,
     method: "POST",
@@ -177,55 +321,139 @@ async function customTranslate(value, config) {
     },
     body: JSON.stringify({
       model: config.customModelId,
-      temperature: 0,
+      temperature: 0.2,
       stream: false,
+      response_format: { type: "json_object" },
       messages: [
-        { role: "system", content: systemPrompt(config.targetLanguage) },
-        { role: "user", content: value },
+        { role: "system", content: batchPrompt(config.targetLanguage) },
+        { role: "user", content: JSON.stringify({ items }) },
       ],
     }),
     timeoutMs: 60000,
   });
-  const status = Number(response?.status ?? 0);
+  const responseStatus = Number(response?.status ?? 0);
   let parsed = null;
   try {
     parsed = JSON.parse(String(response?.bodyText ?? ""));
   } catch {
     parsed = null;
   }
-  if (status === 401 || status === 403) throw new Error("自定义接口认证失败：检查 API Key 与模型权限");
-  if (status === 404) throw new Error("自定义接口返回 404：检查基址与模型 ID");
-  if (status < 200 || status >= 300) {
+  if (responseStatus === 401 || responseStatus === 403) throw httpError(responseStatus, "自定义接口认证失败：检查 API Key 与模型权限");
+  if (responseStatus === 404) throw httpError(404, "自定义接口返回 404：检查基址与模型 ID");
+  if (responseStatus < 200 || responseStatus >= 300) {
     const detail = text(parsed?.error?.message).slice(0, 120);
-    throw new Error(`自定义接口失败（HTTP ${status}）${detail ? `：${detail}` : ""}`);
+    throw httpError(responseStatus, `自定义接口失败（HTTP ${responseStatus}）${detail ? `：${detail}` : ""}`);
   }
   const content = parsed?.choices?.[0]?.message?.content;
-  const out = typeof content === "string" ? content.trim() : "";
-  if (!out) throw new Error("自定义接口返回空译文");
-  return out;
+  return itemsById(parseItems(content));
 }
 
-async function modelTranslate(value, config) {
+async function modelTranslateGroup(values, config) {
   const model = await pickModel(config);
-  if (!model) throw new Error("没有可用的模型，请先在应用里添加模型");
+  if (!model) throw httpError(500, "没有可用的模型，请先在应用里添加模型");
+  const items = values.map((value, index) => ({ id: index + 1, text: value }));
   const result = await pi.agent.complete({
     modelKey: model.key,
-    system: systemPrompt(config.targetLanguage),
-    messages: [{ role: "user", content: value }],
+    system: batchPrompt(config.targetLanguage),
+    messages: [{ role: "user", content: JSON.stringify({ items }) }],
   });
-  const out = typeof result?.text === "string" ? result.text.trim() : "";
-  if (!out) throw new Error("模型未返回译文");
-  return out;
+  return itemsById(parseItems(result?.text));
 }
 
-function chunkLimit(config) {
-  return config.mode === "free" ? Math.min(GOOGLE_LIMIT, config.maxChars) : config.maxChars;
+async function translateGroup(values, config) {
+  if (config.mode === "free") return new Map([["1", await googleTranslateUnit(values[0], config)]]);
+  if (config.mode === "custom") return customTranslateGroup(values, config);
+  return modelTranslateGroup(values, config);
 }
 
-async function translateChunk(value, config) {
-  if (config.mode === "free") return googleTranslate(value, config.targetLanguage);
-  if (config.mode === "custom") return customTranslate(value, config);
-  return modelTranslate(value, config);
+/** Short units are batched; long ones go alone so one bad answer cannot sink a batch. */
+function planGroups(values, config) {
+  if (config.mode === "free") return values.map((value) => [value]);
+  const short = [];
+  const long = [];
+  for (const value of values) {
+    if (value.length <= BATCH_UNIT_CHARS) short.push(value);
+    else long.push(value);
+  }
+  const groups = [];
+  for (let index = 0; index < short.length; index += BATCH_UNITS) groups.push(short.slice(index, index + BATCH_UNITS));
+  for (const value of long) groups.push([value]);
+  return groups;
+}
+
+let failure = { status: 0, at: 0 };
+
+function statusOf(error) {
+  const status = Number(error?.status ?? 0);
+  return Number.isFinite(status) ? status : 0;
+}
+
+function cooldownWindow(status) {
+  if (status === 429) return 8000;
+  if (status === 401 || status === 403) return 60000;
+  if (status >= 500) return 6000;
+  return 4000;
+}
+
+function noteFailure(status) {
+  failure = { status: Number(status) || 0, at: Date.now() };
+}
+
+function noteSuccess() {
+  failure = { status: 0, at: 0 };
+}
+
+function cooldownLeft() {
+  if (!failure.status) return 0;
+  return Math.max(0, failure.at + cooldownWindow(failure.status) - Date.now());
+}
+
+/** One request with retries; a live cool-down fails fast so the row retries later. */
+async function requestGroup(values, config) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= RETRY_MAX; attempt += 1) {
+    const wait = cooldownLeft();
+    if (wait > 0) {
+      if (attempt === 0) {
+        const error = httpError(failure.status, `上游限流或异常，冷却 ${Math.ceil(wait / 1000)} 秒后重试`);
+        error.retryAfterMs = wait;
+        throw error;
+      }
+      await sleep(Math.min(wait, 4000));
+    }
+    try {
+      const map = await translateGroup(values, config);
+      noteSuccess();
+      return map;
+    } catch (error) {
+      lastError = error;
+      const status = statusOf(error);
+      noteFailure(status);
+      if (status === 401 || status === 403) break;
+      if (attempt === RETRY_MAX) break;
+      await sleep(status === 429 ? 3000 * (attempt + 1) : 700 * (attempt + 1));
+    }
+  }
+  throw lastError || httpError(500, "翻译请求失败");
+}
+
+/** Translate every value, keeping what validated and reporting what did not. */
+async function translateValues(values, config) {
+  const results = new Map();
+  let firstError = null;
+  for (const group of planGroups(values, config)) {
+    try {
+      const map = await requestGroup(group, config);
+      group.forEach((value, index) => {
+        const out = map instanceof Map ? map.get(String(index + 1)) : undefined;
+        if (looksTranslated(out, value, config.targetLanguage)) results.set(value, String(out).trim());
+      });
+    } catch (error) {
+      firstError = firstError || error;
+      if (statusOf(error) === 401 || statusOf(error) === 403) break;
+    }
+  }
+  return { results, error: firstError };
 }
 
 function sweep() {
@@ -244,38 +472,69 @@ function nextJobId() {
   return `job-${Date.now().toString(36)}-${(seq += 1)}`;
 }
 
-function startJob(value, config) {
-  const key = hash(`${config.mode}\u0000${config.targetLanguage}\u0000${config.modelKey}\u0000${config.customBaseUrl}\u0000${config.customModelId}\u0000${value}`);
-  const cached = cache.get(key);
-  if (cached) {
-    const doneId = nextJobId();
-    jobs.set(doneId, { status: "done", translated: cached, at: Date.now() });
-    return { jobId: doneId, cached: true };
+function startJob(request, config) {
+  const source = String(request?.text ?? "");
+  const final = request?.final === true;
+  // Every paragraph belongs in the row; only the finished ones are eligible to send.
+  const all = splitUnits(source);
+  const eligible = final ? all : all.filter((unit) => unit.closed);
+  if (eligible.length === 0) return { ok: true, empty: true, pending: 0, total: all.length };
+  const missing = [];
+  const seen = new Set();
+  for (const unit of eligible) {
+    const key = unitKey(config, unit.text);
+    if (cache.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    // A paragraph already written in the target language would only echo itself.
+    if (alreadyInTarget(unit.text, config.targetLanguage)) {
+      remember(key, unit.text);
+      continue;
+    }
+    missing.push(unit.text);
   }
-  // Two rows carrying the same text share one request instead of racing each other.
-  const sharedId = inFlight.get(key);
+  if (missing.length === 0) {
+    const doneId = nextJobId();
+    const ready = assemble(all, config);
+    jobs.set(doneId, { status: "done", ...ready, missing: 0, at: Date.now() });
+    return { ok: true, jobId: doneId, cached: true, pending: 0, total: ready.total };
+  }
+  // Identical missing units share one request instead of racing each other.
+  const jobKey = hash(`${channelSignature(config)}\u0000${final ? "final" : "open"}\u0000${missing.join("\u0000")}`);
+  const sharedId = inFlight.get(jobKey);
   if (sharedId && jobs.get(sharedId)?.status === "running") {
-    return { jobId: sharedId, cached: false, joined: true };
+    return { ok: true, jobId: sharedId, cached: false, joined: true, pending: missing.length, total: all.length };
   }
   const id = nextJobId();
-  jobs.set(id, { status: "running", at: Date.now() });
-  inFlight.set(key, id);
+  jobs.set(id, { status: "running", at: Date.now(), total: eligible.length });
+  inFlight.set(jobKey, id);
   void (async () => {
     try {
-      const chunks = splitChunks(value, chunkLimit(config));
-      const parts = [];
-      for (const chunk of chunks) parts.push(await translateChunk(chunk, config));
-      const translated = parts.join("\n\n");
-      cache.set(key, translated);
-      if (cache.size > 400) cache.delete(cache.keys().next().value);
-      jobs.set(id, { status: "done", translated, at: Date.now(), chunks: parts.length });
+      const { results, error } = await translateValues(missing, config);
+      for (const [value, translated] of results) remember(unitKey(config, value), translated);
+      const ready = assemble(all, config);
+      const missingCount = eligible.reduce((count, unit) => (cache.has(unitKey(config, unit.text)) ? count : count + 1), 0);
+      if (error && ready.translated === 0) {
+        jobs.set(id, {
+          status: "error",
+          error: String(error?.message || error),
+          retryAfterMs: error?.retryAfterMs || cooldownLeft(),
+          at: Date.now(),
+        });
+        return;
+      }
+      jobs.set(id, { status: "done", ...ready, missing: missingCount, at: Date.now() });
     } catch (error) {
-      jobs.set(id, { status: "error", error: String(error?.message || error), at: Date.now() });
+      jobs.set(id, {
+        status: "error",
+        error: String(error?.message || error),
+        retryAfterMs: error?.retryAfterMs || cooldownLeft(),
+        at: Date.now(),
+      });
     } finally {
-      if (inFlight.get(key) === id) inFlight.delete(key);
+      if (inFlight.get(jobKey) === id) inFlight.delete(jobKey);
     }
   })();
-  return { jobId: id, cached: false };
+  return { ok: true, jobId: id, cached: false, pending: missing.length, total: all.length };
 }
 
 async function describe(config) {
@@ -387,14 +646,22 @@ async function onRendererCall(method, args = {}) {
       if (!config.autoTranslateOnExpand && !args?.manual) return { ok: false, reason: "manual-only" };
       if (value.length < config.minChars) return { ok: false, reason: "too-short" };
       if (!channelReady(config)) return { ok: false, reason: "channel-not-configured" };
-      const started = startJob(value, config);
-      return { ok: true, ...started };
+      sweep();
+      return startJob({ text: value, final: args?.final === true }, config);
     }
     case "translatePoll": {
       const job = jobs.get(String(args?.jobId || ""));
       if (!job) return { status: "missing" };
-      if (job.status === "done") return { status: "done", translated: job.translated };
-      if (job.status === "error") return { status: "error", error: job.error };
+      if (job.status === "done") {
+        return {
+          status: "done",
+          translation: job.translation,
+          total: job.total,
+          translated: job.translated,
+          missing: typeof job.missing === "number" ? job.missing : job.total - job.translated,
+        };
+      }
+      if (job.status === "error") return { status: "error", error: job.error, retryAfterMs: job.retryAfterMs || 0 };
       return { status: "running" };
     }
     default: {
@@ -465,6 +732,7 @@ async function onLoad() {
       cache.clear();
       jobs.clear();
       inFlight.clear();
+      noteSuccess();
       await pi.ui.showToast("思考翻译缓存已清空");
     },
   });

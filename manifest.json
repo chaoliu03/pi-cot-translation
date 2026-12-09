@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.qljiange.cot-translation",
   "name": "CoT Translation",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Translate reasoning rows automatically when they expand. Free Google translation or a paid model: an already-added model, or your own OpenAI-compatible endpoint with your key.",
   "i18n": {
     "en": {
@@ -20,7 +20,7 @@
   "license": "MIT",
   "homepage": "https://github.com/qljiange/pi-cot-translation",
   "categories": ["productivity"],
-  "changelog": "1.0.2 — identical text still in flight now shares one translation request instead of one call per row, and the composer keys each pending poll locally so every joined row still receives the result. 1.0.1 — the settings panel can save again: the panel's plugin.setSettings call is answered by a new onPanelInvoke hook, and both panel and renderer writes share one validated patch. 1.0.0 — first public release: automatic translation of expanded reasoning rows, three channels (free Google, an added model, a custom OpenAI-compatible endpoint with your own key), per-row original/translation toggle, response cache, settings panel.",
+  "changelog": "1.0.3 — reasoning is translated per finished paragraph with a per-paragraph cache, so a streaming row only pays for new text; identical paragraphs are merged into one batched request (four short ones at a time); echoed or wrong-script answers are rejected instead of shown; 429/5xx failures retry with backoff and then hold a cool-down instead of hammering the channel. 1.0.2 — identical text still in flight now shares one translation request instead of one call per row, and the composer keys each pending poll locally so every joined row still receives the result. 1.0.1 — the settings panel can save again: the panel's plugin.setSettings call is answered by a new onPanelInvoke hook, and both panel and renderer writes share one validated patch. 1.0.0 — first public release: automatic translation of expanded reasoning rows, three channels (free Google, an added model, a custom OpenAI-compatible endpoint with your own key), per-row original/translation toggle, response cache, settings panel.",
   "safetyNotes": "Sends the text of an expanded reasoning row to the channel you choose: Google translate (free), a model already configured in this app, or your own OpenAI-compatible endpoint. The custom API key is stored as plain text in the plugin settings file on this machine. No session record, model context or reasoning parameter is changed.",
   "main": "main.js",
   "renderer": "renderer/index.mjs",
@@ -149,8 +149,8 @@
       },
       {
         "key": "maxChars",
-        "title": "Maximum characters per request (400-12000)",
-        "description": "Long reasoning is split at paragraph breaks. The free channel is capped at 1500.",
+        "title": "Longest text per free-channel request (400-12000)",
+        "description": "Only the free Google channel needs this: a longer paragraph is cut at a space. Paid channels send whole paragraphs.",
         "type": "number",
         "default": 4000,
         "scope": "plugin"
@@ -174,7 +174,7 @@
       {
         "key": "growthPercent",
         "title": "Retranslate growth threshold (percent)",
-        "description": "A translated row is not translated again until its text grows by this share.",
+        "description": "A streaming row sends only finished paragraphs, and only once their text grew by this share.",
         "type": "number",
         "default": 25,
         "scope": "plugin"
