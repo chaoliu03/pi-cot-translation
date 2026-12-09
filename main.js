@@ -292,6 +292,58 @@ const SETTABLE = new Set([
   "showOriginalFirst",
   "labelStyle",
 ]);
+const BOOLEAN_KEYS = new Set(["enabled", "autoTranslateOnExpand", "showOriginalFirst"]);
+const NUMBER_RANGES = Object.freeze({
+  maxChars: [400, 12000],
+  minChars: [1, 2000],
+  settleMs: [0, 10000],
+  growthPercent: [0, 100],
+});
+const LANGUAGE_TAGS = new Set(["zh-CN", "zh-TW", "en", "ja", "ko", "de", "fr", "es", "ru"]);
+
+/** Keep only known keys and store them in the shape `settings()` reads back. */
+function sanitizePatch(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const patch = {};
+  for (const key of Object.keys(source)) {
+    if (!SETTABLE.has(key)) continue;
+    const value = source[key];
+    if (key === "mode") {
+      if (MODES.has(value)) patch.mode = value;
+      continue;
+    }
+    if (BOOLEAN_KEYS.has(key)) {
+      patch[key] = value === true || value === "true";
+      continue;
+    }
+    if (NUMBER_RANGES[key]) {
+      const [min, max] = NUMBER_RANGES[key];
+      patch[key] = clampNumber(value, min, max, DEFAULTS[key]);
+      continue;
+    }
+    if (key === "targetLanguage") {
+      const next = text(value, DEFAULTS.targetLanguage);
+      patch.targetLanguage = LANGUAGE_TAGS.has(next) ? next : DEFAULTS.targetLanguage;
+      continue;
+    }
+    if (key === "labelStyle") {
+      patch.labelStyle = value === "full" ? "full" : "compact";
+      continue;
+    }
+    if (key === "customBaseUrl") {
+      patch.customBaseUrl = text(value, DEFAULTS.customBaseUrl).replace(/\/+$/, "");
+      continue;
+    }
+    patch[key] = text(value);
+  }
+  return patch;
+}
+
+async function applyPatch(raw) {
+  const patch = sanitizePatch(raw);
+  if (Object.keys(patch).length > 0) await pi.plugin.setSettings(patch);
+  return patch;
+}
 
 async function onRendererCall(method, args = {}) {
   switch (method) {
@@ -305,12 +357,7 @@ async function onRendererCall(method, args = {}) {
       return { models, selected: config.modelKey || (models.find((row) => row.isDefault)?.key ?? "") };
     }
     case "setConfig": {
-      const patch = {};
-      for (const [key, value] of Object.entries(args || {})) {
-        if (!SETTABLE.has(key)) continue;
-        patch[key] = value;
-      }
-      if (Object.keys(patch).length > 0) await pi.plugin.setSettings(patch);
+      await applyPatch(args);
       return describe(await settings());
     }
     case "toggle": {
@@ -339,6 +386,30 @@ async function onRendererCall(method, args = {}) {
     default: {
       const error = new Error(`Unsupported renderer method: ${method}`);
       error.code = "PLUGIN_CALL_NO_HANDLER";
+      throw error;
+    }
+  }
+}
+
+/**
+ * The settings panel reaches the main process through `pluginBridge.invoke`.
+ * The host answers its own bridge channels itself and forwards the rest as
+ * `panel.invoke`, which lands here — `plugin.setSettings` is one of those.
+ */
+async function onPanelInvoke(channel, payload) {
+  switch (String(channel || "")) {
+    case "plugin.setSettings": {
+      const body = payload && typeof payload === "object" ? payload : {};
+      const patch = await applyPatch(body.patch && typeof body.patch === "object" ? body.patch : body);
+      return { ok: true, saved: Object.keys(patch), ...(await describe(await settings())) };
+    }
+    case "plugin.getSettings":
+    case "cotTranslation.config": {
+      return describe(await settings());
+    }
+    default: {
+      const error = new Error(`Unsupported panel channel: ${channel}`);
+      error.code = "PLUGIN_PANEL_NO_HANDLER";
       throw error;
     }
   }
@@ -392,4 +463,4 @@ async function onUnload() {
   jobs.clear();
 }
 
-module.exports = { onLoad, onUnload, onRendererCall };
+module.exports = { onLoad, onUnload, onRendererCall, onPanelInvoke };

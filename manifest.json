@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.qljiange.cot-translation",
   "name": "CoT Translation",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Translate reasoning rows automatically when they expand. Free Google translation or a paid model: an already-added model, or your own OpenAI-compatible endpoint with your key.",
   "i18n": {
     "en": {
@@ -20,7 +20,7 @@
   "license": "MIT",
   "homepage": "https://github.com/qljiange/pi-cot-translation",
   "categories": ["productivity"],
-  "changelog": "1.0.0 — first public release: automatic translation of expanded reasoning rows, three channels (free Google, an added model, a custom OpenAI-compatible endpoint with your own key), per-row original/translation toggle, response cache, settings panel.",
+  "changelog": "1.0.1 — the settings panel can save again: the panel's plugin.setSettings call is answered by a new onPanelInvoke hook, and both panel and renderer writes share one validated patch. 1.0.0 — first public release: automatic translation of expanded reasoning rows, three channels (free Google, an added model, a custom OpenAI-compatible endpoint with your own key), per-row original/translation toggle, response cache, settings panel.",
   "safetyNotes": "Sends the text of an expanded reasoning row to the channel you choose: Google translate (free), a model already configured in this app, or your own OpenAI-compatible endpoint. The custom API key is stored as plain text in the plugin settings file on this machine. No session record, model context or reasoning parameter is changed.",
   "main": "main.js",
   "renderer": "renderer/index.mjs",
