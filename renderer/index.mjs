@@ -40,7 +40,8 @@ let styleNode = null;
 let ticks = 0;
 let config = { ...FALLBACK_CONFIG };
 const records = new WeakMap();
-const running = new Map();
+const running = new Map(); // local run id -> { jobId, record }
+let runSeq = 0;
 
 const el = React.createElement;
 
@@ -193,22 +194,24 @@ async function startTranslation(body, record, value, manual) {
     syncToggle(record);
     return;
   }
-  running.set(started.jobId, { record });
+  // One job can feed several rows, so a run is keyed locally, never by job id.
+  for (const [runId, entry] of running) if (entry.record === record) running.delete(runId);
+  running.set(`run-${(runSeq += 1)}`, { jobId: started.jobId, record });
   ensurePolling();
 }
 
 async function poll() {
-  for (const [jobId, entry] of [...running]) {
+  for (const [runId, entry] of [...running]) {
+    const { jobId, record } = entry;
     let result;
     try {
       result = await call("translatePoll", { jobId });
     } catch {
-      running.delete(jobId);
+      running.delete(runId);
       continue;
     }
     if (result?.status === "running") continue;
-    running.delete(jobId);
-    const record = entry.record;
+    running.delete(runId);
     if (!record.toggle || !record.toggle.isConnected) continue;
     if (result?.status === "done" && typeof result.translated === "string") {
       renderTranslation(record, result.translated);

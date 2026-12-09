@@ -32,6 +32,7 @@ const CHUNK_HARD_LIMIT = 200;
 
 const cache = new Map();
 const jobs = new Map();
+const inFlight = new Map(); // cache key -> the job id still running for that key
 let seq = 0;
 
 function clampNumber(value, min, max, fallback) {
@@ -239,15 +240,26 @@ function channelReady(config) {
   return true;
 }
 
+function nextJobId() {
+  return `job-${Date.now().toString(36)}-${(seq += 1)}`;
+}
+
 function startJob(value, config) {
   const key = hash(`${config.mode}\u0000${config.targetLanguage}\u0000${config.modelKey}\u0000${config.customBaseUrl}\u0000${config.customModelId}\u0000${value}`);
   const cached = cache.get(key);
-  const id = `job-${Date.now().toString(36)}-${(seq += 1)}`;
   if (cached) {
-    jobs.set(id, { status: "done", translated: cached, at: Date.now() });
-    return { jobId: id, cached: true };
+    const doneId = nextJobId();
+    jobs.set(doneId, { status: "done", translated: cached, at: Date.now() });
+    return { jobId: doneId, cached: true };
   }
+  // Two rows carrying the same text share one request instead of racing each other.
+  const sharedId = inFlight.get(key);
+  if (sharedId && jobs.get(sharedId)?.status === "running") {
+    return { jobId: sharedId, cached: false, joined: true };
+  }
+  const id = nextJobId();
   jobs.set(id, { status: "running", at: Date.now() });
+  inFlight.set(key, id);
   void (async () => {
     try {
       const chunks = splitChunks(value, chunkLimit(config));
@@ -259,6 +271,8 @@ function startJob(value, config) {
       jobs.set(id, { status: "done", translated, at: Date.now(), chunks: parts.length });
     } catch (error) {
       jobs.set(id, { status: "error", error: String(error?.message || error), at: Date.now() });
+    } finally {
+      if (inFlight.get(key) === id) inFlight.delete(key);
     }
   })();
   return { jobId: id, cached: false };
@@ -450,6 +464,7 @@ async function onLoad() {
     run: async () => {
       cache.clear();
       jobs.clear();
+      inFlight.clear();
       await pi.ui.showToast("思考翻译缓存已清空");
     },
   });
@@ -461,6 +476,7 @@ async function onUnload() {
   await pi.commands.unregister("cotTranslation.models");
   await pi.commands.unregister("cotTranslation.clearCache");
   jobs.clear();
+  inFlight.clear();
 }
 
 module.exports = { onLoad, onUnload, onRendererCall, onPanelInvoke };

@@ -9,6 +9,7 @@ Read the model's reasoning (thinking) rows in your own language. A row that you 
 - Shows the translation inside the row and switches the button to "original".
 - Splits long reasoning at paragraph breaks, then joins the parts in order.
 - Caches the translation per source text, language and channel, so a repeated expand costs nothing.
+- Merges identical text still in flight into one request instead of racing one per row.
 - Skips a retranslation until the row text grows past a configurable share (default 25%).
 - Settings live in the plugin panel. The composer keeps one small toggle.
 
@@ -62,6 +63,7 @@ Network access is limited to the ten declared domains.
 - 译文显示在行内，按钮切换为「原文」。
 - 长思考按段落切段翻译，再按顺序拼接。
 - 译文按原文、语言与通道缓存，重复展开不再请求。
+- 同一段仍在上一次请求中的文本会合并为一次请求，不会一行发一次。
 - 文本增长超过阈值（默认 25%）才重新翻译。
 - 配置在插件面板里。输入框只保留一个小开关。
 
